@@ -629,6 +629,8 @@ export default function App() {
         {activeTab === 'github' && (
           <GitHubPkgView
             items={allItems}
+            customItems={customItems}
+            ps3Ip={consoleState.ps3Ip}
             accentBtnClass={activePreset.btnClass}
             accentHex={activePreset.accentHex}
           />

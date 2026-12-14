@@ -2,6 +2,11 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { INITIAL_CATALOG } from './src/data/catalog';
+import { generateExpandedCatalog } from './src/utils/bulkCatalog';
+import { buildAutoBuildPkgFromCatalog } from './src/utils/packageBuilder';
+import { inspectAutoPkgEntries } from './src/utils/pkgPacker';
+import type { CatalogItem, GitHubProjectConfig } from './src/types/ps3';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -189,12 +194,255 @@ async function scanPs3Folder(rootDir: string, maxItems: number) {
   return results;
 }
 
+const DEFAULT_PROJECT_CONFIG: GitHubProjectConfig = {
+  repoName: 'cellxmb-ps3-pkg',
+  appName: 'CellXMB Studio',
+  titleId: 'CELLXMB01',
+  version: '01.00',
+  firmwareTarget: 'CFW & HEN Universal',
+  defaultRepoUrl: 'https://raw.githubusercontent.com/your-user/your-repo/main/repos.example.json',
+  includeNetsrvClient: true,
+  includeWebmanBridge: true,
+  includeSfoPatcher: true,
+  includeRetroLauncher: true,
+  includeThemeEngine: true,
+};
+
+interface CachedAutoBuild {
+  filename: string;
+  bytes: Uint8Array;
+  repoCacheJson: string;
+  sha1Hex: string;
+  trailerSha1Hex: string;
+  catalogCount: number;
+  itemCount: number;
+  hasEboot: boolean;
+  revision: 'debug' | 'retail';
+  builtAt: string;
+  entries: Array<{ path: string; sizeBytes: number; flagsHex: string; isDir: boolean; isExec: boolean }>;
+}
+
+let cachedAutoBuild: CachedAutoBuild | null = null;
+const SERVER_BUILTIN_10K = generateExpandedCatalog(10000, 'builtin-scale-10k');
+
+function runServerAutoPkgBuild(params: {
+  config?: Partial<GitHubProjectConfig>;
+  accentHex?: string;
+  revision?: 'debug' | 'retail';
+  includeBuiltins?: boolean;
+  customItems?: CatalogItem[];
+  ebootBytes?: Uint8Array;
+}): CachedAutoBuild {
+  const mergedConfig: GitHubProjectConfig = {
+    ...DEFAULT_PROJECT_CONFIG,
+    ...(params.config ?? {}),
+  };
+  const includeBuiltins = params.includeBuiltins !== false;
+  const customList = Array.isArray(params.customItems) ? params.customItems : [];
+  const items = includeBuiltins
+    ? [...customList, ...INITIAL_CATALOG, ...SERVER_BUILTIN_10K]
+    : customList.length > 0
+    ? customList
+    : INITIAL_CATALOG;
+
+  const built = buildAutoBuildPkgFromCatalog(
+    items,
+    mergedConfig,
+    params.accentHex || '#2563EB',
+    {
+      revision: params.revision === 'retail' ? 'retail' : 'debug',
+      ebootBytes: params.ebootBytes,
+      includeFullCatalog: true,
+    }
+  );
+  const verified = inspectAutoPkgEntries(built.bytes);
+
+  const cached: CachedAutoBuild = {
+    filename: built.filename,
+    bytes: built.bytes,
+    repoCacheJson: built.repoCacheJson,
+    sha1Hex: built.sha1Hex,
+    trailerSha1Hex: built.trailerSha1Hex,
+    catalogCount: built.catalogCount,
+    itemCount: built.itemCount,
+    hasEboot: built.hasEboot,
+    revision: built.revision,
+    builtAt: new Date().toISOString(),
+    entries: built.entries,
+  };
+  if (!verified.valid || !verified.trailerSha1Valid) {
+    throw new Error('PKG self-verification failed after build.');
+  }
+  cachedAutoBuild = cached;
+  return cached;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '128kb' }));
+  const largeJsonParser = express.json({ limit: '12mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/pkg/auto-build') {
+      return largeJsonParser(req, res, next);
+    }
+    return express.json({ limit: '128kb' })(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'cellxmb-ps3-bridge' });
+  });
+
+  app.post('/api/pkg/auto-build', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      let ebootBytes: Uint8Array | undefined;
+      if (typeof body.ebootBase64 === 'string' && body.ebootBase64.trim().length > 0) {
+        const buf = Buffer.from(body.ebootBase64.trim(), 'base64');
+        if (buf.length > 8 * 1024 * 1024) {
+          res.status(413).json({ ok: false, error: 'حجم ملف EBOOT.BIN يتجاوز الحد الأقصى (8 ميجابايت).' });
+          return;
+        }
+        ebootBytes = new Uint8Array(buf);
+      }
+
+      const started = Date.now();
+      const built = runServerAutoPkgBuild({
+        config: body.config,
+        accentHex: typeof body.accentHex === 'string' ? body.accentHex : '#2563EB',
+        revision: body.revision === 'retail' ? 'retail' : 'debug',
+        includeBuiltins: body.includeBuiltins !== false,
+        customItems: Array.isArray(body.customItems) ? body.customItems.slice(0, 2000) : [],
+        ebootBytes,
+      });
+      const durationMs = Math.max(1, Date.now() - started);
+
+      res.json({
+        ok: true,
+        filename: built.filename,
+        sizeBytes: built.bytes.length,
+        sha1Hex: built.sha1Hex,
+        trailerSha1Hex: built.trailerSha1Hex,
+        catalogCount: built.catalogCount,
+        itemCount: built.itemCount,
+        hasEboot: built.hasEboot,
+        revision: built.revision,
+        builtAt: built.builtAt,
+        durationMs,
+        downloadUrl: '/api/pkg/latest.pkg',
+        repoCacheUrl: '/api/pkg/repo_cache.json',
+        entries: built.entries,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'فشل البناء التلقائي لحزمة PKG.',
+      });
+    }
+  });
+
+  app.get('/api/pkg/latest.pkg', (_req, res) => {
+    const active = cachedAutoBuild ?? runServerAutoPkgBuild({});
+    const safeName = active.filename.replace(/[^A-Za-z0-9_.-]/g, '_');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('X-PKG-SHA1', active.sha1Hex);
+    res.send(Buffer.from(active.bytes));
+  });
+
+  app.get('/api/pkg/repo_cache.json', (_req, res) => {
+    const active = cachedAutoBuild ?? runServerAutoPkgBuild({});
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.send(active.repoCacheJson);
+  });
+
+  app.get('/api/github/status', async (req, res) => {
+    const rawRepo = typeof req.query?.repo === 'string' ? req.query.repo.trim() : '';
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawRepo)) {
+      res.status(400).json({
+        ok: false,
+        error: 'أدخل اسم المستودع بصيغة owner/repo (مثل user/cellxmb-ps3-pkg).',
+      });
+      return;
+    }
+
+    try {
+      const headers = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'CellXMB-Studio-AutoBuilder',
+      };
+      const [relResp, runsResp] = await Promise.all([
+        fetch(`https://api.github.com/repos/${rawRepo}/releases?per_page=3`, {
+          headers,
+          signal: AbortSignal.timeout(6000),
+        }),
+        fetch(`https://api.github.com/repos/${rawRepo}/actions/runs?per_page=3`, {
+          headers,
+          signal: AbortSignal.timeout(6000),
+        }),
+      ]);
+
+      if (relResp.status === 404) {
+        res.status(404).json({
+          ok: false,
+          error: `المستودع ${rawRepo} غير موجود أو خاص (Private).`,
+        });
+        return;
+      }
+
+      const releases = relResp.ok ? ((await relResp.json()) as Array<Record<string, unknown>>) : [];
+      const runsPayload = runsResp.ok ? ((await runsResp.json()) as { workflow_runs?: Array<Record<string, unknown>> }) : {};
+      const runs = Array.isArray(runsPayload.workflow_runs) ? runsPayload.workflow_runs : [];
+
+      let pkgAsset: {
+        name: string;
+        size: number;
+        downloadUrl: string;
+        tagName: string;
+        publishedAt: string;
+      } | null = null;
+
+      for (const rel of releases) {
+        const assets = Array.isArray(rel.assets) ? (rel.assets as Array<Record<string, unknown>>) : [];
+        const match = assets.find(
+          (a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.pkg')
+        );
+        if (match && typeof match.browser_download_url === 'string') {
+          pkgAsset = {
+            name: String(match.name),
+            size: Number(match.size) || 0,
+            downloadUrl: match.browser_download_url,
+            tagName: String(rel.tag_name || 'latest'),
+            publishedAt: String(rel.published_at || ''),
+          };
+          break;
+        }
+      }
+
+      const latestRun = runs[0]
+        ? {
+            id: Number(runs[0].id) || 0,
+            name: String(runs[0].name || 'Build PS3 Homebrew PKG'),
+            status: String(runs[0].status || 'unknown'),
+            conclusion: runs[0].conclusion ? String(runs[0].conclusion) : null,
+            htmlUrl: String(runs[0].html_url || `https://github.com/${rawRepo}/actions`),
+            updatedAt: String(runs[0].updated_at || ''),
+          }
+        : null;
+
+      res.json({
+        ok: true,
+        repo: rawRepo,
+        actionsUrl: `https://github.com/${rawRepo}/actions`,
+        releasesUrl: `https://github.com/${rawRepo}/releases`,
+        latestRun,
+        pkgAsset,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: 'تعذر الاتصال بـ GitHub API حالياً. تحقق من الاتصال بالإنترنت.',
+        detail: err instanceof Error ? err.message : 'GitHub API error',
+      });
+    }
   });
 
   app.post('/api/library/scan-folder', async (req, res) => {

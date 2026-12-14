@@ -158,7 +158,7 @@ export function generateGitHubRepoFiles(
   const cleanAccent = /^#[0-9A-Fa-f]{6}$/.test(accentHex) ? accentHex.slice(1) : '2563EB';
   const accentArgb = `0xFF${cleanAccent.toUpperCase()}`;
 
-  const workflowYml = `name: Build PS3 Homebrew PKG
+  const workflowYml = `name: Auto-Build PS3 Homebrew PKG
 
 on:
   push:
@@ -178,23 +178,30 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Compile EBOOT.BIN and Package (.pkg)
+      - name: Compile EBOOT.BIN & Auto-Package (.pkg)
         run: |
           make clean
           make pkg
+          sha1sum *.pkg > PKG_SHA1.txt
           ls -lh *.pkg
 
       - name: Upload PS3 PKG Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${safeRepo}-ps3-pkg
-          path: "*.pkg"
+          path: |
+            *.pkg
+            PKG_SHA1.txt
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Auto-Publish Latest PKG Release
         uses: softprops/action-gh-release@v2
         with:
-          files: "*.pkg"
+          tag_name: latest-build
+          name: "${safeAppName} Auto-Built PKG"
+          make_latest: true
+          files: |
+            *.pkg
+            PKG_SHA1.txt
 `;
 
   const makefile = `# ${safeAppName} — PSL1GHT Build Configuration
@@ -246,6 +253,7 @@ pkg: $(TARGET).self
 \t@cp pkg/PARAM.SFO pkgfiles/PARAM.SFO
 \t@if [ -f "$(ICON0)" ]; then cp $(ICON0) pkgfiles/ICON0.PNG; fi
 \t@if [ -f "$(PIC1)" ]; then cp $(PIC1) pkgfiles/PIC1.PNG; fi
+\t@if [ -d "pkg/USRDIR" ]; then cp -r pkg/USRDIR/* pkgfiles/USRDIR/ 2>/dev/null || true; fi
 \t@$(PKG) --contentid $(CONTENTID) pkgfiles $(TARGET)_v$(VERSION).pkg
 \t@echo "PKG built: $(TARGET)_v$(VERSION).pkg"
 
@@ -1330,21 +1338,33 @@ int main(int argc, const char *argv[]) {
     2
   );
 
+  const autoBuildScript = `#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[1/3] Running PSL1GHT toolchain inside Docker (bucanero/ps3toolchain:latest)..."
+docker run --rm -v "$(pwd):/work" -w /work bucanero/ps3toolchain:latest bash -c "make clean && make pkg"
+
+echo "[2/3] Verifying generated .pkg & computing SHA-1..."
+ls -lh *.pkg
+sha1sum *.pkg
+
+echo "[3/3] Ready! Copy *.pkg to USB:/packages/ and install via PS3 Package Manager."
+`;
+
   const readmeMd = `# ${safeAppName} (${safeTitleId})
 
-مستودع PS3 Homebrew متكامل وجاهز للبناء التلقائي عبر **GitHub Actions** وإنتاج ملف \`.pkg\` قابل للتثبيت على **CFW** و **PS3HEN** مع واجهة RSX 720p متعددة التبويبات وصوت تفاعلي وتحميل بالخلفية.
+مستودع PS3 Homebrew متكامل مع **بناء تلقائي ينتج ملف \`.pkg\`** عبر **GitHub Actions** أو **Docker**، متوافق مع **CFW** و **PS3HEN**.
 
-## خطوات إنتاج ملف الـ PKG من GitHub
-1. ارفع هذا المجلد كاملاً إلى مستودع جديد على GitHub (يتضمن \`pkg/PARAM.SFO\` و \`pkg/ICON0.PNG\` و \`pkg/PIC1.PNG\`).
-2. ادخل إلى تبويب **Actions** وشغّل \`Build PS3 Homebrew PKG\`.
-3. بعد انتهاء البناء، ستجد ملف \`${safeRepo}_v${safeVer}.pkg\` جاهزاً للتحميل في **Artifacts** (أو **Releases** عند دفع Tag).
-4. انقل ملف \`.pkg\` إلى فلاشة FAT32 أو \`/dev_hdd0/packages/\` وثبّته من **Package Manager**.
+## البناء التلقائي عبر GitHub Actions
+1. ارفع هذا المجلد كاملاً إلى مستودع GitHub جديد (يتضمن \`pkg/PARAM.SFO\` و \`pkg/ICON0.PNG\` و \`pkg/USRDIR/repo_cache.json\`).
+2. فور الدفع على فرع \`main\`، يبني GitHub Actions ملف \`EBOOT.BIN\` ويحزم معه \`repo_cache.json\` والصور داخل \`${safeRepo}_v${safeVer}.pkg\`.
+3. ينشر GitHub تلقائياً ملف \`.pkg\` في صفحة **Releases** تحت \`latest-build\` وفي **Artifacts**.
 
-## الوحدات المدمجة
-- **\`source/ui_rsx.c\`**: محرك واجهة RSX/GCM 720p مزدوج المخزن مع 5 تبويبات (Games, Retro, Apps, Mods, System) وخلفية موجية.
-- **\`source/net_client.c\`**: خيط تحميل بالخلفية (\`sysThreadCreate\`) مع استئناف \`HTTP Range\` والتحقق بـ \`SHA-1\` وتثبيت \`/install.ps3\`.
-- **\`source/audio_fx.c\`**: مؤثرات صوتية عبر \`sys_audio\` عند التنقل والتركيب.
-- **\`source/sfo_patch.c\`**: تعديل \`PARAM.SFO\` وتشغيل أنوية Retro/PS2 عبر \`sysProcessExitSpawn2\`.
+## البناء التلقائي محلياً بضغطة واحدة (Docker)
+\`\`\`bash
+chmod +x auto-build-pkg.sh
+./auto-build-pkg.sh
+\`\`\`
 `;
 
   return [
@@ -1352,13 +1372,19 @@ int main(int argc, const char *argv[]) {
       path: '.github/workflows/build-pkg.yml',
       language: 'yaml',
       content: workflowYml,
-      descriptionAr: 'ملف GitHub Actions الذي يبني ملف .pkg تلقائياً باستخدام حاوية ps3toolchain عند كل رفع للكود.',
+      descriptionAr: 'بناء تلقائي في GitHub Actions ينتج ملف .pkg وينشره في Releases تلقائياً عند كل رفع.',
+    },
+    {
+      path: 'auto-build-pkg.sh',
+      language: 'bash',
+      content: autoBuildScript,
+      descriptionAr: 'سكربت بناء تلقائي بضغطة واحدة عبر Docker ps3toolchain لإنتاج EBOOT.BIN و .pkg محلياً.',
     },
     {
       path: 'Makefile',
       language: 'makefile',
       content: makefile,
-      descriptionAr: 'ملف تجميع PSL1GHT لجميع وحدات C والربط مع RSX و Audio و Net وتغليف حزمة .pkg.',
+      descriptionAr: 'ملف تجميع PSL1GHT وتضمين pkg/USRDIR/ (قائمة الألعاب والصور) تلقائياً داخل ملف .pkg.',
     },
     {
       path: 'source/main.c',

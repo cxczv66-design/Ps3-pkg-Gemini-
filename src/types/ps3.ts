@@ -143,7 +143,7 @@ export interface GitHubProjectConfig {
 
 export interface GeneratedRepoFile {
   path: string;
-  language: 'yaml' | 'makefile' | 'c' | 'h' | 'json' | 'markdown';
+  language: 'yaml' | 'makefile' | 'c' | 'h' | 'json' | 'markdown' | 'bash';
   content: string;
   descriptionAr: string;
 }

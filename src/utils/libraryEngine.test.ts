@@ -97,6 +97,8 @@ test('generateGitHubRepoFiles injects custom Title ID, RSX UI, net_client, and w
   const netClientH = files.find((f) => f.path === 'include/net_client.h');
   const audioFxC = files.find((f) => f.path === 'source/audio_fx.c');
   const sfoPatchC = files.find((f) => f.path === 'source/sfo_patch.c');
+  const makefile = files.find((f) => f.path === 'Makefile');
+  const autoBuildSh = files.find((f) => f.path === 'auto-build-pkg.sh');
   assert.ok(workflow);
   assert.ok(mainC);
   assert.ok(uiRsxH);
@@ -104,7 +106,12 @@ test('generateGitHubRepoFiles injects custom Title ID, RSX UI, net_client, and w
   assert.ok(netClientH);
   assert.ok(audioFxC);
   assert.ok(sfoPatchC);
+  assert.ok(makefile);
+  assert.ok(autoBuildSh);
   assert.equal(workflow.content.includes('bucanero/ps3toolchain:latest'), true);
+  assert.equal(workflow.content.includes('tag_name: latest-build'), true);
+  assert.equal(makefile.content.includes('pkg/USRDIR'), true);
+  assert.equal(autoBuildSh.content.includes('make pkg'), true);
   assert.equal(mainC.content.includes('MYHUB0099'), true);
   assert.equal(mainC.content.includes('MAX_PS3_CATALOG'), true);
   assert.equal(mainC.content.includes('BTN_TRIANGLE'), true);

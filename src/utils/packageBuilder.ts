@@ -1,5 +1,6 @@
 import type { CatalogItem, GitHubProjectConfig, PackageFormat } from '../types/ps3';
-import { computeSha1Hex, buildSamplePkgBytes } from './pkgParser';
+import { computeSha1Hex } from './pkgParser';
+import { buildAutoPs3Pkg, type AutoPkgBuildResult } from './pkgPacker';
 import { buildParamSfoBytes } from './sfoBuilder';
 import { generatePs3ArtworkPng } from './pngBuilder';
 import { buildZipArchive } from './zip';
@@ -9,6 +10,144 @@ export interface BuiltDownloadArtifact {
   bytes: Uint8Array;
   sha1Hex: string;
   mimeType: string;
+}
+
+export function buildCatalogRepoCachePayload(
+  items: CatalogItem[],
+  config: Pick<GitHubProjectConfig, 'appName' | 'titleId'>
+) {
+  const safeTitleId =
+    (config.titleId || 'CELLXMB01')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .padEnd(9, '0')
+      .slice(0, 9);
+  const safeAppName = (config.appName || 'CellXMB Studio').trim();
+  const slice = items.slice(0, 16384);
+
+  return {
+    repoName: safeAppName,
+    titleId: safeTitleId,
+    generatedAt: new Date().toISOString(),
+    totalItems: slice.length,
+    items: slice.map((it) => {
+      const slug = it.title.replace(/[^A-Za-z0-9_.-]+/g, '_').slice(0, 48) || it.titleId;
+      const ps3Path = it.sourceNote.startsWith('/')
+        ? it.sourceNote
+        : it.category === 'retro'
+        ? `/dev_hdd0/ROMS/${slug}.zip`
+        : it.category === 'classics'
+        ? `/net0/PS2ISO/${slug}.iso`
+        : it.category === 'apps'
+        ? `/packages/${slug}.pkg`
+        : `/net0/PS3ISO/${slug}.iso`;
+      return {
+        title: it.title,
+        titleId: it.titleId,
+        category:
+          it.category === 'retro'
+            ? 'retro'
+            : it.category === 'classics'
+            ? 'classics'
+            : it.category === 'apps'
+            ? 'apps'
+            : it.category === 'themes'
+            ? 'themes'
+            : 'games',
+        region: it.region,
+        format: it.formats[0] ?? 'ISO',
+        sizeMb: it.sizeMb,
+        coverAccent: it.coverAccent,
+        path: ps3Path,
+        downloadUrl: it.downloadUrl ?? '',
+      };
+    }),
+  };
+}
+
+export interface AutoBuildPkgParams {
+  revision?: 'debug' | 'retail';
+  ebootBytes?: Uint8Array;
+  includeFullCatalog?: boolean;
+}
+
+/**
+ * Automatically builds a full multi-entry .PKG file containing:
+ * PARAM.SFO, ICON0.PNG, PIC1.PNG, USRDIR/repo_cache.json, USRDIR/covers/*.png,
+ * and optionally USRDIR/EBOOT.BIN if supplied.
+ */
+export function buildAutoBuildPkgFromCatalog(
+  items: CatalogItem[],
+  config: GitHubProjectConfig,
+  accentHex = '#2563EB',
+  options: AutoBuildPkgParams = {}
+): AutoPkgBuildResult & { repoCacheJson: string; catalogCount: number } {
+  const safeTitleId =
+    (config.titleId || 'CELLXMB01')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .padEnd(9, '0')
+      .slice(0, 9);
+  const safeRepo =
+    (config.repoName || 'cellxmb-ps3-pkg')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_') || 'cellxmb_ps3_pkg';
+  const safeVer = (config.version || '01.00').trim();
+  const safeAppName = (config.appName || 'CellXMB Studio').trim();
+  const revision = options.revision ?? 'debug';
+
+  const sfoBytes = buildParamSfoBytes({
+    title: safeAppName,
+    titleId: safeTitleId,
+    appVer: safeVer,
+    ps3SystemVer: '04.9000',
+    category: 'HG',
+    resolutionFlags: 0x3f,
+    soundFormat: 0x17,
+    remotePlay: true,
+    bootable: true,
+  });
+
+  const iconBytes = generatePs3ArtworkPng(320, 176, accentHex);
+  const pic1Bytes = generatePs3ArtworkPng(640, 360, accentHex);
+
+  const selectedItems = options.includeFullCatalog === false ? items.slice(0, 250) : items;
+  const repoPayload = buildCatalogRepoCachePayload(selectedItems, config);
+  const repoCacheJson = JSON.stringify(repoPayload);
+
+  const files: Array<{ path: string; data: Uint8Array | string; isExec?: boolean }> = [
+    { path: 'PARAM.SFO', data: sfoBytes },
+    { path: 'ICON0.PNG', data: iconBytes },
+    { path: 'PIC1.PNG', data: pic1Bytes },
+    { path: 'USRDIR/repo_cache.json', data: repoCacheJson },
+    { path: 'USRDIR/covers/games.png', data: generatePs3ArtworkPng(160, 120, '#2563EB') },
+    { path: 'USRDIR/covers/retro.png', data: generatePs3ArtworkPng(160, 120, '#10B981') },
+    { path: 'USRDIR/covers/classics.png', data: generatePs3ArtworkPng(160, 120, '#F59E0B') },
+    { path: 'USRDIR/covers/apps.png', data: generatePs3ArtworkPng(160, 120, '#8B5CF6') },
+    { path: 'USRDIR/covers/themes.png', data: generatePs3ArtworkPng(160, 120, '#EC4899') },
+  ];
+
+  if (options.ebootBytes && options.ebootBytes.length > 0) {
+    files.push({
+      path: 'USRDIR/EBOOT.BIN',
+      data: options.ebootBytes,
+      isExec: true,
+    });
+  }
+
+  const built = buildAutoPs3Pkg({
+    titleId: safeTitleId,
+    contentId: `UP0001-${safeTitleId}_00-0000000000000001`,
+    revision,
+    filename: `${safeRepo}_v${safeVer}_${revision}.pkg`,
+    files,
+  });
+
+  return {
+    ...built,
+    repoCacheJson,
+    catalogCount: repoPayload.totalItems,
+  };
 }
 
 /**
@@ -32,17 +171,6 @@ export function buildDownloadArtifactForItem(
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '')
       .slice(0, 32) || cleanId.toLowerCase();
-
-  if (format === 'PKG') {
-    const contentId = `UP0001-${cleanId}_00-CELLXMB000000001`;
-    const bytes = buildSamplePkgBytes(contentId, 6);
-    return {
-      filename: `${slug}_${cleanId}.pkg`,
-      bytes,
-      sha1Hex: computeSha1Hex(bytes),
-      mimeType: 'application/octet-stream',
-    };
-  }
 
   const sfoBytes = buildParamSfoBytes({
     title: item.title.slice(0, 64),
@@ -81,6 +209,27 @@ export function buildDownloadArtifactForItem(
     2
   );
 
+  if (format === 'PKG') {
+    const contentId = `UP0001-${cleanId}_00-CELLXMB000000001`;
+    const builtPkg = buildAutoPs3Pkg({
+      titleId: cleanId,
+      contentId,
+      revision: 'debug',
+      filename: `${slug}_${cleanId}.pkg`,
+      files: [
+        { path: 'PARAM.SFO', data: sfoBytes },
+        { path: 'ICON0.PNG', data: iconBytes },
+        { path: 'USRDIR/item_manifest.json', data: manifestJson },
+      ],
+    });
+    return {
+      filename: builtPkg.filename,
+      bytes: builtPkg.bytes,
+      sha1Hex: builtPkg.sha1Hex,
+      mimeType: 'application/octet-stream',
+    };
+  }
+
   const readmeTxt = [
     `${item.title} (${cleanId})`,
     `Format: ${format} | System: ${item.systemLabel}`,
@@ -107,7 +256,7 @@ export function buildDownloadArtifactForItem(
 
 /**
  * Builds a complete FAT32 USB Starter Pack (.zip) containing:
- * - packages/<repo>_v<ver>_manifest.pkg (PKG header container)
+ * - packages/<repo>_v<ver>_autobuild.pkg (Multi-entry Debug PKG container with SFO, icons, repo_cache.json)
  * - dev_hdd0/game/<TITLE_ID>/USRDIR/repo_cache.json (all up to 16,384 items + custom user titles)
  * - dev_hdd0/game/<TITLE_ID>/PARAM.SFO, ICON0.PNG, PIC1.PNG & category cover PNGs
  * - USB_INSTALL_GUIDE_AR.txt
@@ -130,45 +279,10 @@ export function buildUsbStarterPack(
   const safeVer = (config.version || '01.00').trim();
   const safeAppName = (config.appName || 'CellXMB Studio').trim();
 
-  const slice = items.slice(0, 16384);
-  const repoCachePayload = {
-    repoName: safeAppName,
-    titleId: safeTitleId,
-    generatedAt: new Date().toISOString(),
-    totalItems: slice.length,
-    items: slice.map((it) => {
-      const slug = it.title.replace(/[^A-Za-z0-9_.-]+/g, '_').slice(0, 48) || it.titleId;
-      const ps3Path = it.sourceNote.startsWith('/')
-        ? it.sourceNote
-        : it.category === 'retro'
-        ? `/dev_hdd0/ROMS/${slug}.zip`
-        : it.category === 'classics'
-        ? `/net0/PS2ISO/${slug}.iso`
-        : it.category === 'apps'
-        ? `/packages/${slug}.pkg`
-        : `/net0/PS3ISO/${slug}.iso`;
-      return {
-        title: it.title,
-        titleId: it.titleId,
-        category:
-          it.category === 'retro'
-            ? 'retro'
-            : it.category === 'classics'
-            ? 'classics'
-            : it.category === 'apps'
-            ? 'apps'
-            : it.category === 'themes'
-            ? 'themes'
-            : 'games',
-        region: it.region,
-        format: it.formats[0] ?? 'ISO',
-        sizeMb: it.sizeMb,
-        coverAccent: it.coverAccent,
-        path: ps3Path,
-        downloadUrl: it.downloadUrl ?? '',
-      };
-    }),
-  };
+  const autoPkg = buildAutoBuildPkgFromCatalog(items, config, accentHex, {
+    revision: 'debug',
+    includeFullCatalog: true,
+  });
 
   const sfoBytes = buildParamSfoBytes({
     title: safeAppName,
@@ -184,30 +298,26 @@ export function buildUsbStarterPack(
 
   const iconBytes = generatePs3ArtworkPng(320, 176, accentHex);
   const pic1Bytes = generatePs3ArtworkPng(640, 360, accentHex);
-  const pkgStubBytes = buildSamplePkgBytes(`UP0001-${safeTitleId}_00-0000000000000001`, 12);
 
   const guideAr = [
     `=== ${safeAppName} (${safeTitleId}) — دليل التثبيت عبر فلاشة USB على PS3 ===`,
     '',
     '1. قم بتهيئة الفلاشة بصيغة FAT32 (MBR).',
-    `2. لتثبيت التطبيق التنفيذي الحقيقي (EBOOT.BIN) على جهاز PS3:`,
-    '   - حمّل مشروع GitHub من زر (تحميل كود GitHub الكاملة) وارفعه إلى GitHub Actions.',
-    '   - سيبني GitHub تلقائياً ملف .pkg الرسمي عبر ps3toolchain جاهزاً للنقل إلى مجلد USB:/packages/',
-    '   - من جهاز PS3 (CFW أو PS3HEN): ادخل إلى Package Manager -> Install Package Files -> Standard.',
-    `3. انسخ المجلد dev_hdd0/game/${safeTitleId}/USRDIR/ إلى القرص الداخلي عبر FTP أو multiMAN`,
-    `   لتظهر جميع العناصر (${slice.length.toLocaleString('en-US')} سجل) مرتبة مع أغلفة الفئات وأزرار DualShock 3.`,
-    '4. ملاحظة قانونية: لا تُضمَّن الألعاب التجارية المحمية؛ لربط نسختك الاحتياطية الخاصة (مثل قرصك في /net0/PS3ISO/)',
-    '   أضفها من زر (إضافة أي لعبة / ربط ملف) قبل تصدير هذه الحزمة أو ضع مسارها في repo_cache.json.',
+    `2. ضع ملف ${autoPkg.filename} داخل مجلد USB:/packages/ للتثبيت عبر Package Manager.`,
+    '3. لملف EBOOT.BIN مجمّع بالمعالج PowerPC64:',
+    '   - ارفع كود GitHub الجاهز ليبني GitHub Actions ملف .pkg التنفيذي تلقائياً عبر ps3toolchain.',
+    '   - أو ارفع ملف EBOOT.BIN في محرك البناء التلقائي داخل CellXMB Studio لإنتاج حزمة .pkg موحدة.',
+    `4. انسخ المجلد dev_hdd0/game/${safeTitleId}/USRDIR/ إذا أردت تحديث قاعدة البيانات (${autoPkg.catalogCount.toLocaleString('en-US')} سجل) مع أغلفة الفئات.`,
   ].join('\n');
 
   const zipBytes = buildZipArchive([
-    { path: `packages/${safeRepo}_v${safeVer}_manifest.pkg`, data: pkgStubBytes },
+    { path: `packages/${safeRepo}_v${safeVer}_autobuild.pkg`, data: autoPkg.bytes },
     { path: `dev_hdd0/game/${safeTitleId}/PARAM.SFO`, data: sfoBytes },
     { path: `dev_hdd0/game/${safeTitleId}/ICON0.PNG`, data: iconBytes },
     { path: `dev_hdd0/game/${safeTitleId}/PIC1.PNG`, data: pic1Bytes },
     {
       path: `dev_hdd0/game/${safeTitleId}/USRDIR/repo_cache.json`,
-      data: JSON.stringify(repoCachePayload, null, 2),
+      data: autoPkg.repoCacheJson,
     },
     {
       path: `dev_hdd0/game/${safeTitleId}/USRDIR/covers/games.png`,
@@ -237,6 +347,6 @@ export function buildUsbStarterPack(
     bytes: zipBytes,
     sha1Hex: computeSha1Hex(zipBytes),
     mimeType: 'application/zip',
-    itemCount: slice.length,
+    itemCount: autoPkg.catalogCount,
   };
 }

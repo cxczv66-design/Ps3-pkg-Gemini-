@@ -756,7 +756,7 @@ export function LibraryView({
                 className="inline-flex items-center justify-center gap-2 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 text-xs font-semibold text-blue-200 transition-colors hover:bg-blue-500/20 whitespace-nowrap shrink-0"
               >
                 <Package className="h-4 w-4" aria-hidden="true" />
-                <span>حزمة الفلاشة و PKG</span>
+                <span>بناء تلقائي لـ .PKG والفلاشة</span>
               </button>
             )}
             <button

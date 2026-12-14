@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { INITIAL_CATALOG } from '../data/catalog';
 import { parsePkgBytes } from './pkgParser';
-import { buildDownloadArtifactForItem, buildUsbStarterPack } from './packageBuilder';
+import { inspectAutoPkgEntries } from './pkgPacker';
+import {
+  buildAutoBuildPkgFromCatalog,
+  buildDownloadArtifactForItem,
+  buildUsbStarterPack,
+} from './packageBuilder';
 
 test('buildDownloadArtifactForItem builds valid PKG header with matching SHA-1', () => {
   const item = INITIAL_CATALOG[0];
@@ -52,4 +57,35 @@ test('buildUsbStarterPack packs PARAM.SFO, covers, PKG manifest, and custom item
   assert.equal(decoded.includes('repo_cache.json'), true);
   assert.equal(decoded.includes('BLES99999'), true);
   assert.equal(decoded.includes('USB_INSTALL_GUIDE_AR.txt'), true);
+});
+
+test('buildAutoBuildPkgFromCatalog builds verifiable multi-file PS3 PKG with catalog items', () => {
+  const result = buildAutoBuildPkgFromCatalog(
+    INITIAL_CATALOG.slice(0, 8),
+    {
+      repoName: 'cellxmb-auto',
+      appName: 'CellXMB Auto',
+      titleId: 'CELLXMB01',
+      version: '01.20',
+      firmwareTarget: 'CFW & HEN Universal',
+      defaultRepoUrl: 'https://example.com/repo.json',
+      includeNetsrvClient: true,
+      includeWebmanBridge: true,
+      includeSfoPatcher: true,
+      includeRetroLauncher: true,
+      includeThemeEngine: true,
+    },
+    '#2563EB'
+  );
+
+  assert.equal(result.filename, 'cellxmb-auto_v01.20_debug.pkg');
+  assert.equal(result.catalogCount, 8);
+  assert.equal(result.parsedHeader.valid, true);
+
+  const inspected = inspectAutoPkgEntries(result.bytes);
+  assert.equal(inspected.valid, true);
+  assert.equal(inspected.trailerSha1Valid, true);
+  assert.ok(inspected.entries.some((e) => e.path === 'PARAM.SFO'));
+  assert.ok(inspected.entries.some((e) => e.path === 'ICON0.PNG'));
+  assert.ok(inspected.entries.some((e) => e.path === 'USRDIR/repo_cache.json'));
 });

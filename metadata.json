@@ -1,0 +1,6 @@
+{
+  "name": "CellXMB Studio",
+  "description": "PS3 PKG hub, ps3netsrv instant-play workspace, PARAM.SFO modder, console controller, and automated GitHub Actions PKG builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
